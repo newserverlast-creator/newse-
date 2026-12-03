@@ -497,6 +497,9 @@ import sys as _sys_for_shutdown
 # ===========================
 _EXECUTOR = ThreadPoolExecutor(max_workers=16, thread_name_prefix="bot_worker")
 
+# ⚡ PURCHASE — ডেলিভারির জন্য আলাদা pool, অন্য ভারী কাজের পেছনে order লাইনে দাঁড়াবে না
+_PURCHASE_EXECUTOR = ThreadPoolExecutor(max_workers=32, thread_name_prefix="purchase_worker")
+
 # ✅ BROADCAST — আলাদা, dedicated thread pool (main bot_worker pool থেকে আলাদা)।
 # এতে হাজার হাজার ইউজারকে parallel এ মেসেজ পাঠানোর সময়ও normal ইউজার
 # ইন্টারঅ্যাকশন (buy/deposit/etc) হ্যান্ডেল করা _EXECUTOR থ্রেডগুলো ব্যস্ত হয়ে
@@ -561,7 +564,7 @@ def _flush_all_pending_writes():
         except Exception as _fd_e:
             logging.error(f"dashboard flush on shutdown failed: {_fd_e}")
         # ২) queue তে থাকা সব async MySQL write
-        for _pool in (_EXECUTOR, _DB_EXECUTOR):
+        for _pool in (_PURCHASE_EXECUTOR, _EXECUTOR, _DB_EXECUTOR):
             _st = threading.Thread(target=lambda p=_pool: p.shutdown(wait=True, cancel_futures=False), daemon=True)
             _st.start()
             _st.join(timeout=15)   # আটকে থাকলে ১৫ সেকেন্ডের বেশি অপেক্ষা নয়
@@ -8909,31 +8912,70 @@ GM_MENU_PAGE_SIZE = 20     # Gmail API মেনুতে প্রতি পে
 
 
 _gm_sales_cache = {"t": 0.0, "d": {}}
+_gm_sales_lock = threading.Lock()
+_gm_sales_inflight = False
+_GM_SALES_TTL = 180
+
+
+def _gm_sales_fetch():
+    """সব প্ল্যাটফর্মের বিক্রির সংখ্যা MySQL থেকে আনে (শুধু ব্যাকগ্রাউন্ডে চলে — ক্লিকের পথে কখনো না)।
+    ⚡ আগে: ৩৪টা gm_sold ব্লব পুরোটা ডাউনলোড + JSON parse, প্রতিবার ৮টা নতুন থ্রেড = ৮টা নতুন SSL কানেকশন।
+    এখন: ১টা SQL query (JSON_LENGTH) — ডেটা ট্রান্সফার প্রায় শূন্য। ব্যর্থ হলে পুরোনো পদ্ধতি (১টা থ্রেডে)।"""
+    keys = list(GMAIL_PLATFORMS.keys())
+    try:
+        conn = _get_mysql_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT data_key, JSON_LENGTH(data_value) FROM bot_data WHERE data_key LIKE %s",
+                ("gm_sold:%",))
+            rows = cur.fetchall()
+        got = {str(r[0])[len("gm_sold:"):]: int(r[1] or 0) for r in rows}
+        return {k: got.get(k, 0) for k in keys}
+    except Exception as e:
+        logging.warning(f"gm sales counts SQL path failed, fallback: {e}")
+    res = {}
+    for k in keys:
+        try:
+            d = _mysql_get_key(f"gm_sold:{k}")
+            res[k] = len(d) if isinstance(d, dict) else 0
+        except Exception:
+            res[k] = _gm_sales_cache["d"].get(k, 0)
+    return res
+
+
+def _gm_sales_refresh():
+    """ব্যাকগ্রাউন্ড রিফ্রেশ (single-flight — একসাথে একটাই চলে)।"""
+    global _gm_sales_inflight
+    with _gm_sales_lock:
+        if _gm_sales_inflight:
+            return
+        _gm_sales_inflight = True
+
+    def _job():
+        global _gm_sales_inflight
+        try:
+            _gm_sales_cache["d"] = _gm_sales_fetch()
+            _gm_sales_cache["t"] = _gm_time.time()
+        except Exception as e:
+            logging.error(f"gm sales refresh error: {e}")
+            _gm_sales_cache["t"] = _gm_time.time() - _GM_SALES_TTL + 15   # ১৫s পর আবার চেষ্টা
+        finally:
+            with _gm_sales_lock:
+                _gm_sales_inflight = False
+    try:
+        _EXECUTOR.submit(_job)       # বিদ্যমান pool — নতুন থ্রেড/কানেকশন খোলে না
+    except Exception:
+        with _gm_sales_lock:
+            _gm_sales_inflight = False
 
 
 def _gm_sales_counts():
     """সব ইউজারের মোট বিক্রি — প্ল্যাটফর্ম অনুযায়ী {key: কতগুলো মেইল বিক্রি হয়েছে}।
-    প্রতিবার DB না ঘেঁটে ৩ মিনিট cache করা হয়।"""
-    now = _gm_time.time()
-    if now - _gm_sales_cache["t"] < 180 and _gm_sales_cache["d"]:
-        return _gm_sales_cache["d"]
-    keys = list(GMAIL_PLATFORMS.keys())
-
-    def _cnt(k):
-        try:
-            d = _mysql_get_key(f"gm_sold:{k}")
-            return len(d) if isinstance(d, dict) else 0
-        except Exception:
-            return _gm_sales_cache["d"].get(k, 0)
-    try:
-        with ThreadPoolExecutor(max_workers=8) as ex:
-            res = dict(zip(keys, ex.map(_cnt, keys)))
-    except Exception as e:
-        logging.error(f"gm sales counts error: {e}")
-        return _gm_sales_cache["d"]
-    _gm_sales_cache["d"] = res
-    _gm_sales_cache["t"] = now
-    return res
+    ⚡ stale-while-revalidate: ক্লিকের সময় DB কখনো ছোঁয়া হয় না — cache যা আছে সাথে সাথে ফেরত দেয়,
+    পুরোনো হলে ব্যাকগ্রাউন্ডে রিফ্রেশ হয়। (শুধু বাটনের ক্রম ঠিক করতে লাগে, তাই সামান্য পুরোনো হলেও সমস্যা নেই)"""
+    if _gm_time.time() - _gm_sales_cache["t"] >= _GM_SALES_TTL:
+        _gm_sales_refresh()
+    return _gm_sales_cache["d"]
 
 
 def _gm_menu_order(uid, db):
@@ -11790,7 +11832,8 @@ def _gm_send_items(user_id, order_id, saved, kb, life_min=0):
 
 
 def _gm_purchase(user_id, product_name, quantity, price, total_price, show_name,
-                 current_balance, db, order_id, current_time, discount_percent=0, promo_code=None):
+                 current_balance, db, order_id, current_time, discount_percent=0, promo_code=None,
+                 processing_msg_id=None):
     """Gmail প্রোডাক্ট কেনা। process_purchase এর user-lock/in-flight ধরা অবস্থায় ডাকা হয়।
     সফল হলে True (balance কেটে অর্ডার সেভ হয়েছে), নইলে False (balance কাটেনি)।"""
     import csv as _csv, io as _io
@@ -11857,6 +11900,7 @@ def _gm_purchase(user_id, product_name, quantity, price, total_price, show_name,
     # ── ডেলিভারি (স্টক লক ছাড়া) ──
     new_balance = round(current_balance - total_price, 2)
     try:
+        _drop_processing_now(user_id, processing_msg_id)
         bot.send_message(user_id,
             t(user_id, "purchase_success", order_id=order_id, product=show_name, qty=quantity,
               price=price, total=total_price, bal=new_balance, date=current_time,
@@ -25563,23 +25607,30 @@ def get_api_dashboard_data():
 # ===========================
 
 def _dispatch_purchase(user_id, *args, **kwargs):
-    """⚡ process_purchase কে background thread এ চালাও।
-    API/Bulkmail product delivery তে external network call (POST/GET,
-    কখনো ৩টা পর্যন্ত sequential call) লাগে যেটা কয়েক সেকেন্ড সময় নিতে
-    পারে। আগে এটা main handler thread এ synchronous ভাবে চলত, ফলে
-    delivery message আসার আগ পর্যন্ত bot ওই user এর জন্য (এবং worker
-    থ্রেড ব্যস্ত থাকলে অন্য user দের জন্যও) block হয়ে থাকত।
-    এখন সাথে সাথে "processing" feedback পাঠিয়ে আসল purchase background
-    এ পাঠানো হচ্ছে — bot instantly responsive থাকবে, delivery যতটুকু
-    সময় লাগার লাগবে (network এর উপর নির্ভর করে) কিন্তু bot আটকে থাকবে না।"""
+    """⚡ "order processing" মেসেজ দেখিয়ে সাথে সাথে আলাদা pool এ purchase চালাও।"""
     try:
-        msg = bot.send_message(user_id,
-            "🛍️order processing.......",
-            parse_mode="HTML")
+        msg = bot.send_message(user_id, "🛍️order processing.......", parse_mode="HTML")
         processing_msg_id = msg.message_id
     except Exception:
         processing_msg_id = None
-    _EXECUTOR.submit(process_purchase, user_id, *args, _processing_msg_id=processing_msg_id, **kwargs)
+    _PURCHASE_EXECUTOR.submit(process_purchase, user_id, *args, _processing_msg_id=processing_msg_id, **kwargs)
+
+
+def _drop_processing_now(user_id, processing_msg_id):
+    """প্রোডাক্ট পাঠানোর ঠিক মুহূর্তে "processing" মেসেজ মোছো — background এ,
+    তাই মোছার জন্য ডেলিভারি এক মুহূর্তও অপেক্ষা করে না।"""
+    if processing_msg_id:
+        _UI_EXECUTOR.submit(_delete_processing_msg, user_id, processing_msg_id)
+
+
+def _send_purchase_log(text):
+    """Log channel এ background এ পাঠাও — ক্রেতার পরের order আটকে থাকবে না।"""
+    def _job():
+        try:
+            bot.send_message(LOG_CHANNEL_ID, text, parse_mode="HTML")
+        except Exception as e:
+            logging.error(f"Log channel send error: {e}")
+    _EXECUTOR.submit(_job)
 
 
 def _delete_processing_msg(user_id, processing_msg_id):
@@ -25735,11 +25786,6 @@ def process_purchase(user_id, product_name, quantity, price, total_price, displa
         order_id = f"ORD-{uuid.uuid4().hex[:8].upper()}"
         current_time = get_now()
 
-        # ✅ ডেলিভারির ঠিক আগে "processing" মেসেজটা ডিলিট করে দেওয়া হচ্ছে —
-        # নিচের কোনো ব্রাঞ্চেই (API/local stock/zero-price ইত্যাদি) আর
-        # সেই মেসেজ দেখা যাবে না, তারপর প্রোডাক্ট ডেলিভার হবে।
-        _delete_processing_msg(user_id, _processing_msg_id)
-
         # ── Safety check: price 0 হলে API product deliver হবে না ──
         # ✅ BUG FIX: Edu Mail 24H / 72H price DB তে সেট না থাকলে block করো
         if product_name in API_PRODUCTS and total_price == 0:
@@ -25851,6 +25897,7 @@ def process_purchase(user_id, product_name, quantity, price, total_price, displa
                 _update_db_cache_in_place(db)  # cache instant update — user balance কাটা দেখবে
 
                 # Purchase success message
+                _drop_processing_now(user_id, _processing_msg_id)
                 bot.send_message(user_id,
                     t(user_id, "purchase_success",
                       order_id=order_id, product=show_name, qty=quantity,
@@ -25973,15 +26020,14 @@ def process_purchase(user_id, product_name, quantity, price, total_price, displa
                 invalidate_stock_cache(product_name)
 
                 try:
-                    bot.send_message(LOG_CHANNEL_ID,
+                    _send_purchase_log(
                         f"🛒 <b>Purchase Successful!</b>🎉\n\n"
                         f"👤 <b>User ID:</b> <code>{mask_id(user_id)}</code>\n"
                         f"📦 <b>Product:</b> {show_name}\n"
                         f"🔢 <b>Quantity:</b> {quantity} pcs\n"
                         f"💰 <b>Total:</b> {total_price} BDT\n"
                         f"🆔 <b>Order ID:</b> <code>{mask_id(order_id)}</code>\n"
-                        f"✅ <b>Status: Delivered</b>\n📅 <b>Date:</b> {current_time}",
-                        parse_mode="HTML")
+                        f"✅ <b>Status: Delivered</b>\n📅 <b>Date:</b> {current_time}")
                 except Exception as e:
                     logging.error(f"Log channel send error: {e}")
 
@@ -26079,6 +26125,7 @@ def process_purchase(user_id, product_name, quantity, price, total_price, displa
                 _update_db_cache_in_place(db)
 
                 # Purchase success message
+                _drop_processing_now(user_id, _processing_msg_id)
                 bot.send_message(user_id,
                     t(user_id, "purchase_success",
                       order_id=order_id, product=show_name, qty=quantity,
@@ -26194,15 +26241,14 @@ def process_purchase(user_id, product_name, quantity, price, total_price, displa
                 invalidate_stock_cache(product_name)
 
                 try:
-                    bot.send_message(LOG_CHANNEL_ID,
+                    _send_purchase_log(
                         f"🛒 <b>Purchase Successful!</b>🎉\n\n"
                         f"👤 <b>User ID:</b> <code>{mask_id(user_id)}</code>\n"
                         f"📦 <b>Product:</b> {show_name}\n"
                         f"🔢 <b>Quantity:</b> {quantity} pcs\n"
                         f"💰 <b>Total:</b> {total_price} BDT\n"
                         f"🆔 <b>Order ID:</b> <code>{mask_id(order_id)}</code>\n"
-                        f"✅ <b>Status: Delivered</b>\n📅 <b>Date:</b> {current_time}",
-                        parse_mode="HTML")
+                        f"✅ <b>Status: Delivered</b>\n📅 <b>Date:</b> {current_time}")
                 except: pass
                 log_action("PURCHASE_SUCCESS", user_id,
                     f"Product: {show_name} [bulkmail], Qty: {quantity}, Amount: {total_price}")
@@ -26289,6 +26335,7 @@ def process_purchase(user_id, product_name, quantity, price, total_price, displa
             _update_db_cache_in_place(db)  # cache instant update
 
             # Purchase success message
+            _drop_processing_now(user_id, _processing_msg_id)
             bot.send_message(user_id,
                 t(user_id, "purchase_success",
                   order_id=order_id, product=show_name, qty=quantity,
@@ -26437,13 +26484,12 @@ def process_purchase(user_id, product_name, quantity, price, total_price, displa
 
             # Log
             try:
-                bot.send_message(LOG_CHANNEL_ID,
+                _send_purchase_log(
                     f"🛒 <b>Purchase Successful!</b>🎉\n\n"
                     f"👤 <b>User ID:</b> <code>{mask_id(user_id)}</code>\n"
                     f"📦 <b>Product:</b> {show_name}\n🔢 <b>Quantity:</b> {quantity} pcs\n"
                     f"💰 <b>Total:</b> {total_price} BDT\n🆔 <b>Order ID:</b> <code>{mask_id(order_id)}</code>\n"
-                    f"✅ <b>Status: Delivered</b>\n📅 <b>Date:</b> {current_time}",
-                    parse_mode="HTML")
+                    f"✅ <b>Status: Delivered</b>\n📅 <b>Date:</b> {current_time}")
             except: pass
             log_action("PURCHASE_SUCCESS", user_id,
                 f"Product: {show_name}, Qty: {quantity}, Amount: {total_price}")
@@ -26455,15 +26501,15 @@ def process_purchase(user_id, product_name, quantity, price, total_price, displa
         # ════════════════════════════════════════════════
         if _gm_is_product(product_name):
             if _gm_purchase(user_id, product_name, quantity, price, total_price, show_name,
-                            current_balance, db, order_id, current_time, discount_percent, promo_code):
+                            current_balance, db, order_id, current_time, discount_percent, promo_code,
+                            processing_msg_id=_processing_msg_id):
                 try:
-                    bot.send_message(LOG_CHANNEL_ID,
+                    _send_purchase_log(
                         f"🛒 <b>Purchase Successful!</b>🎉\n\n"
                         f"👤 <b>User ID:</b> <code>{mask_id(user_id)}</code>\n"
                         f"📦 <b>Product:</b> {show_name}\n🔢 <b>Quantity:</b> {quantity} pcs\n"
                         f"💰 <b>Total:</b> {total_price} BDT\n🆔 <b>Order ID:</b> <code>{mask_id(order_id)}</code>\n"
-                        f"✅ <b>Status: Auto-Delivery</b>\n📅 <b>Date:</b> {current_time}",
-                        parse_mode="HTML")
+                        f"✅ <b>Status: Auto-Delivery</b>\n📅 <b>Date:</b> {current_time}")
                 except Exception:
                     pass
                 log_action("PURCHASE_SUCCESS", user_id,
@@ -26648,6 +26694,7 @@ def process_purchase(user_id, product_name, quantity, price, total_price, displa
                                 _buy_kb = get_main_menu(user_id)
                             _remember_last_account_from_dict(user_id, account_dict, product=show_name, order_id=order_id)
                             _send_started = True      # ← এখান থেকে আর restore নয়
+                            _drop_processing_now(user_id, _processing_msg_id)
                             _send_retry(lambda: bot.send_message(user_id, _ok_text, parse_mode="HTML"))
                             # ② তারপর account details + buy menu
                             try:
@@ -26690,6 +26737,7 @@ def process_purchase(user_id, product_name, quantity, price, total_price, displa
                             _buy_kb_b = get_main_menu(user_id)
                         _send_started = True      # ← এখান থেকে আর restore নয়
                         # ① আগে purchase success
+                        _drop_processing_now(user_id, _processing_msg_id)
                         _send_retry(lambda: bot.send_message(user_id, _ok_text_b, parse_mode="HTML"))
                         # ② তারপর file + buy menu (প্রতিবার stream শুরু থেকে)
                         def _do_send_doc():
@@ -26769,18 +26817,19 @@ def process_purchase(user_id, product_name, quantity, price, total_price, displa
                                product_name=product_name)
         # ── Lock ছেড়ে দেওয়ার পরে log করো ──
         try:
-            bot.send_message(LOG_CHANNEL_ID,
+            _send_purchase_log(
                 f"🛒 <b>Purchase Successful!</b>🎉\n\n"
                 f"👤 <b>User ID:</b> <code>{mask_id(user_id)}</code>\n"
                 f"📦 <b>Product:</b> {show_name}\n🔢 <b>Quantity:</b> {quantity} pcs\n"
                 f"💰 <b>Total:</b> {total_price} BDT\n🆔 <b>Order ID:</b> <code>{mask_id(order_id)}</code>\n"
-                f"✅ <b>Status: Auto-Delivery</b>\n📅 <b>Date:</b> {current_time}",
-                parse_mode="HTML")
+                f"✅ <b>Status: Auto-Delivery</b>\n📅 <b>Date:</b> {current_time}")
         except: pass
         log_action("PURCHASE_SUCCESS", user_id,
             f"Product: {show_name}, Qty: {quantity}, Amount: {total_price}")
 
     finally:
+        # ডেলিভারি/এরর মেসেজ যাওয়ার পরে "processing" মেসেজ মোছো (background এ)
+        _UI_EXECUTOR.submit(_delete_processing_msg, user_id, _processing_msg_id)
         user_lock.release()
         _release_in_flight(str(user_id))  # ✅ purchase শেষ — slot খালি
         _clear_duplicate_notices(user_id)  # ✅ জমে থাকা "আগের order process হচ্ছে" নোটিস মুছে ফেলো
@@ -42418,6 +42467,10 @@ if __name__ == "__main__":
 
     # ⚡ সব local xlsx stock এর count আগেই গুনে রাখো — প্রথম ক্লিকেও delay নেই
     _local_prewarm_all()
+    try:
+        _gm_sales_refresh()      # 📮 Gmail API মেনুর সেলস-ক্রম আগেই গরম করে রাখো
+    except Exception:
+        pass
     print("✅ Local stock counts pre-warmed (instant button response)")
 
     # ⚡ Cache Warmer worker — TTL expire হওয়ার আগেই cache refresh করে, যাতে
