@@ -1185,6 +1185,9 @@ def _mysql_atomic_rw(key, mutate_fn, retries=3):
             except Exception:
                 pass
     logging.error(f"MySQL atomic_rw FAILED after {retries} attempts [{key}]: {last_err}")
+    # 🆕 settings/products এর write হারালে চুপচাপ success ধরা যাবে না
+    if key in ("settings", "products", "product_details") and last_err is not None:
+        raise last_err
     return None
 
 # ─── path এর ভেতরের nested dict এ path-navigate করার generic helper ───
@@ -3154,6 +3157,12 @@ def _edu_name_is_sync_owned(cat_short, item_no, db, legacy_tracked=False):
 #   settings/edu_mail_item_counter/{cat_short}   → int (পরের নতুন item নাম্বার —
 #                                                   delete করা নাম্বার কখনো রিইউজ হয় না)
 
+def _edu_as_list(v):
+    """MySQL এ list গুলো {"0": x, "1": y} আকারে থাকে — মানগুলো রিটার্ন করে।"""
+    if isinstance(v, dict):
+        return list(v.values())
+    return list(v or [])
+
 def _edu_mail_default_active_items(cat_short):
     """
     ⚠️ FIX: আগে এখানে 1..total পর্যন্ত সব নাম্বার ডিফল্ট active ধরা হতো,
@@ -3173,7 +3182,7 @@ def get_edu_mail_active_items(cat_short, db=None):
     if saved is None:
         return _edu_mail_default_active_items(cat_short)
     try:
-        return sorted(int(x) for x in saved)
+        return sorted(int(x) for x in _edu_as_list(saved))
     except (TypeError, ValueError):
         return _edu_mail_default_active_items(cat_short)
 
@@ -3192,7 +3201,7 @@ def get_edu_mail_disabled_items(cat_short, db=None):
         db = load_db()
     saved = db.get("settings", {}).get("edu_mail_disabled_items", {}).get(cat_short) or []
     try:
-        return set(int(x) for x in saved)
+        return set(int(x) for x in _edu_as_list(saved))
     except (TypeError, ValueError):
         return set()
 
@@ -3548,6 +3557,19 @@ def set_edu_mail_bulkmail_id(cat_short, item_no, product_id, db=None):
     update_db_path(f"/settings/edu_mail_bulkmail_ids/{key}", int(product_id))
     return register_edu_mail_virtual_product(cat_short, item_no, product_id, db)
 
+def _edu_release_from_autosync(cat_short, item_no, db):
+    """Admin নিজে ID দিলে/মুছলে item টা আর auto-sync এর নিয়ন্ত্রণে থাকবে না —
+    নাহলে আগের product ID এর স্টক দেখে sync এটাকে Off বা Delete করে দিত।"""
+    key = f"{cat_short}:{item_no}"
+    st = db.get("settings", {})
+    tracked = st.get("edu_autosync_items", {}) or {}
+    for pid in [p for p, k in list(tracked.items()) if k == key]:
+        tracked.pop(pid, None)
+        update_db_path(f"/settings/edu_autosync_items/{pid}", None)
+        if (st.get("edu_autosync_off", {}) or {}).get(pid):
+            update_db_path(f"/settings/edu_autosync_off/{pid}", None)
+            set_edu_mail_item_enabled(cat_short, item_no, True, db)
+
 def unset_edu_mail_bulkmail_id(cat_short, item_no, db=None):
     """Admin চাইলে একটা item থেকে website product ID connection মুছে দিতে পারবে।"""
     if db is None:
@@ -3567,6 +3589,14 @@ def init_all_edu_mail_virtual_products(db=None):
         if db is None:
             db = load_db()
         saved = db.get("settings", {}).get("edu_mail_bulkmail_ids", {})
+        # 🆕 REPAIR: আগের বাগে যেসব কানেক্টেড item active লিস্ট থেকে হারিয়েছে সেগুলো ফেরত আনো
+        for cat in _edu_mail_mgr_cats():
+            active = get_edu_mail_active_items(cat, db)
+            linked = [int(k.split(":", 1)[1]) for k, v in saved.items()
+                      if v and k.startswith(cat + ":")]
+            fixed = sorted((set(active) | set(linked)) - {0})   # 0 নাম্বারের কোনো item হয় না
+            if fixed != active:
+                _save_edu_mail_active_items(cat, fixed, db)
         count = 0
         for key, pid in saved.items():
             if not pid:
@@ -14192,12 +14222,20 @@ _SYNC_WRITE_TOPS = {"users", "deposit_requests", "dollar_orders", "verified_trxi
                     "verified_trxids_dates", "sms_pending_trxids", "blocked_trxids",
                     "_pending_refer", "banned_users"}
 
+# 🆕 settings/products প্রতিটা একটাই MySQL row — একসাথে অনেক thread লিখলে lock সংঘর্ষ হয়,
+# আর async queue তে write এর ক্রম উল্টে যেতে পারে। তাই এগুলো একটার পর একটা, সাথে সাথে লেখা হয়।
+_ROW_WRITE_LOCK = threading.RLock()
+_SERIAL_WRITE_TOPS = {"settings", "products", "product_details"}
+
 def update_db_path(path, value, _async=True):
     """MySQL এর specific path শুধু update করো (পুরো DB write না করে)।
     ⚡ FAST: cache invalidate না করে — পরের load_db() instant থাকবে।
     """
     # path থেকে top-level key বের করে cache update করো
     _patch_cache_for_path(path, value)
+    if path.strip("/").split("/", 1)[0] in _SERIAL_WRITE_TOPS:
+        with _ROW_WRITE_LOCK:
+            return _update_db_path_sync(path, value)
     # 🔒 গুরুত্বপূর্ণ ডেটা (ব্যালেন্স/অর্ডার/ডিপোজিট/TrxID) — queue তে না রেখে সাথে সাথে MySQL এ লেখো,
     # যাতে bot যেকোনো মুহূর্তে (crash/kill/redeploy) বন্ধ হলেও latest data MySQL এ থাকে।
     if _async and path.strip("/").split("/", 1)[0] in _SYNC_WRITE_TOPS:
@@ -34352,6 +34390,7 @@ def _callback_worker_impl(call):
     elif callback_data.startswith("admin_edumgr_unlink_"):
         rest = callback_data.replace("admin_edumgr_unlink_", "")
         cat_short, item_no_str = rest.rsplit("_", 1)
+        _edu_release_from_autosync(cat_short, item_no_str, db)
         unset_edu_mail_bulkmail_id(cat_short, item_no_str, db)
         bot.send_message(ADMIN_ID, "✅ Website connection মুছে ফেলা হয়েছে।", parse_mode="HTML")
         text_item, markup_item = _edu_mail_mgr_item_detail_view(cat_short, item_no_str, db)
@@ -36984,6 +37023,26 @@ def admin_p3bulk_setid_step(message, item_no):
     text_item, markup_item = _product3bulk_item_detail_view(item_no, db)
     bot.send_message(user_id, text_item, parse_mode="HTML", reply_markup=markup_item)
 
+def _edu_verify_saved(cat_short, item_no, product_id):
+    """cache নয়, সরাসরি MySQL থেকে পড়ে দেখে ID আর item দুটোই সেভ হয়েছে কিনা।
+    না থাকলে আবার লিখে চেষ্টা করে (মোট ৩ বার)।"""
+    key = f"{cat_short}:{item_no}"
+    for _ in range(3):
+        try:
+            st = _mysql_get_key("settings") or {}
+            id_ok = str((st.get("edu_mail_bulkmail_ids") or {}).get(key)) == str(product_id)
+            active = [int(x) for x in _edu_as_list((st.get("edu_mail_active_items") or {}).get(cat_short))]
+            item_ok = int(item_no) in active
+            if id_ok and item_ok:
+                return True
+            if not id_ok:
+                update_db_path(f"/settings/edu_mail_bulkmail_ids/{key}", int(product_id))
+            if not item_ok:
+                _save_edu_mail_active_items(cat_short, active + [int(item_no)])
+        except Exception as e:
+            logging.error(f"edu verify save error ({key}): {e}")
+    return False
+
 def admin_edu_mail_setid_step(message, cat_short, item_no):
     user_id = str(message.chat.id)
     if message.text == "❌ Cancel":
@@ -36995,7 +37054,15 @@ def admin_edu_mail_setid_step(message, cat_short, item_no):
         bot.register_next_step_handler(msg, lambda m: admin_edu_mail_setid_step(m, cat_short, item_no)); return
     db = load_db()
     product_id = int(raw)
-    v_name = set_edu_mail_bulkmail_id(cat_short, item_no, product_id, db)
+    with _edusync_lock:   # চলমান sync শেষ হওয়ার পর বদলাও
+        db = load_db()
+        _edu_release_from_autosync(cat_short, item_no, db)
+        v_name = set_edu_mail_bulkmail_id(cat_short, item_no, product_id, db)
+        saved_ok = _edu_verify_saved(cat_short, item_no, product_id)
+    if not saved_ok:
+        bot.send_message(user_id,
+            "❌ <b>MySQL এ সেভ হয়নি!</b> ডেটাবেস/লগ চেক করে আবার ID দিন।", parse_mode="HTML")
+        return
     meta = _edu_mail_mgr_cats()[cat_short]
     # 🏷️ ID কানেক্ট হলে বাটনের নাম = website এর "Possible Domain (xxx)" এর ব্র্যাকেটের xxx
     # (আগে যেই নাম ছিল সেটা বদলে যাবে)। cache এ থাকলে সাথে সাথে, না থাকলে সাইট থেকে এনে।
@@ -37019,6 +37086,7 @@ def admin_edu_mail_setid_step(message, cat_short, item_no):
         f"✅ <b>Website Product ID কানেক্ট হয়েছে!</b>\n\n"
         f"📧 {meta['label']} — #{item_no}\n"
         f"🆔 bulkmail.shop Product ID: <code>{product_id}</code>\n"
+        f"💾 MySQL এ সেভ নিশ্চিত হয়েছে\n"
         f"{_auto_name_line}\n"
         f"এখন 💰 Price ও 📝 Description সেট করে দিন — না দিলে price 0 থাকবে।",
         parse_mode="HTML")
